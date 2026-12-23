@@ -39,13 +39,14 @@ type WebUI struct {
 	running      bool
 	statusMsg    string
 	cat          cat.Radio
-	radioState   atomic.Value       // string: what watchRadio last saw
-	radioCancel  context.CancelFunc // ends watchRadio
-	qk4VolumeCat *cat.CATClient     // optional QK4 connection for volume routing
-	exec         *controls.Executor // runs actions for MIDI (and the knob)
-	knob         knobRunner         // the USB knob reader while Started
-	knobNote     string             // status text after the knob's live state: a start failure and ignored rows
-	knobLearnMu  sync.Mutex         // one Learn at a time
+	radioState   atomic.Value               // string: what watchRadio last saw
+	radioCancel  context.CancelFunc         // ends watchRadio
+	qk4VolumeCat *cat.CATClient             // optional QK4 connection for volume routing
+	exec         *controls.Executor         // runs actions for the radio panel, MIDI and the knob
+	panelRef     atomic.Pointer[radioPanel] // the Operate tab's radio panel while Started; read without mu
+	knob         knobRunner                 // the USB knob reader while Started
+	knobNote     string                     // status text after the knob's live state: a start failure and ignored rows
+	knobLearnMu  sync.Mutex                 // one Learn at a time
 	wk           *keyer.Winkeyer
 	midiDrv      *midi.MIDIDriver
 	midiLearnMu  sync.Mutex // one Learn at a time
@@ -140,6 +141,9 @@ func RunWebUI(configPath string) {
 	mux.HandleFunc("/api/knob/status", w.handleKnobStatus)
 	mux.HandleFunc("/api/knob/learn", w.handleKnobLearn)
 	mux.HandleFunc("/api/midi/learn", w.handleMIDILearn)
+	mux.HandleFunc("/api/radio/unkey", w.handleRadioUnkey)
+	mux.HandleFunc("/api/radio/action", w.handleRadioAction)
+	mux.HandleFunc("/api/radio/state", w.handleRadioState)
 	mux.HandleFunc("/api/trace", w.handleTrace)
 	mux.HandleFunc("/api/decode", w.handleDecode)
 	mux.HandleFunc("/api/version", w.handleVersion)
@@ -375,9 +379,37 @@ func (w *WebUI) handleStart(rw http.ResponseWriter, r *http.Request) {
 		go w.radioServer.Run()
 	}
 
-	// Start WinKeyer if serial port selected
+	// The Operate tab's radio panel, MIDI and the knob run actions on one executor.
+	w.exec = controls.New(w.cat)
+
+	// Route volume commands to QK4 if enabled
+	if w.config.QK4Volume {
+		addr := w.config.QK4Address
+		if addr == "" {
+			addr = "127.0.0.1:9299"
+		}
+		qk4 := cat.NewCATClient()
+		if err := qk4.ConnectTCP(addr); err != nil {
+			log.Printf("QK4 volume route: %v (volume will use main radio)", err)
+		} else {
+			w.qk4VolumeCat = qk4
+			w.exec.SetVolumeTarget(qk4)
+			log.Printf("QK4 volume route: connected to %s", addr)
+		}
+	}
+	// The panel must be able to unkey from the moment anything can key.
+	panel := &radioPanel{cat: w.cat, volume: w.cat, exec: w.exec}
+	if w.qk4VolumeCat != nil {
+		panel.volume = w.qk4VolumeCat
+	}
 	if w.config.SerialPort != "" {
 		w.wk = keyer.NewWinkeyer(w.cat)
+		panel.wk = w.wk
+	}
+	w.panelRef.Store(panel)
+
+	// Start WinKeyer if serial port selected
+	if w.wk != nil {
 		w.wk.SetWPM(w.config.KeyerSpeed)
 		if err := w.wk.OpenSerial(w.config.SerialPort); err != nil {
 			// Fatal: roll back everything started above (servers, wattmeter,
@@ -396,28 +428,7 @@ func (w *WebUI) handleStart(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Start MIDI and the knob; both run actions on one executor.
-	midiOn := len(w.config.GetMIDIDevices()) > 0
-	if midiOn || w.config.KnobEnabled {
-		w.exec = controls.New(w.cat)
-
-		// Route volume commands to QK4 if enabled
-		if w.config.QK4Volume {
-			addr := w.config.QK4Address
-			if addr == "" {
-				addr = "127.0.0.1:9299"
-			}
-			qk4 := cat.NewCATClient()
-			if err := qk4.ConnectTCP(addr); err != nil {
-				log.Printf("QK4 volume route: %v (volume will use main radio)", err)
-			} else {
-				w.qk4VolumeCat = qk4
-				w.exec.SetVolumeTarget(qk4)
-				log.Printf("QK4 volume route: connected to %s", addr)
-			}
-		}
-	}
-	if midiOn {
+	if len(w.config.GetMIDIDevices()) > 0 {
 		w.midiDrv = midi.NewMIDIDriver(w.exec, w.config.ToMIDIConfig())
 		go func() {
 			if err := w.midiDrv.Run(); err != nil {
@@ -544,6 +555,7 @@ func (w *WebUI) stopLocked() {
 		w.cat.Close()
 		w.cat = nil
 	}
+	w.panelRef.Store(nil) // last: Unkey must work while a Stop is stuck
 	w.running = false
 	w.statusMsg = "Stopped"
 }
