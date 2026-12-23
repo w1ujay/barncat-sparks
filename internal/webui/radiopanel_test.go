@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ujay/barncat-sparks/internal/cat"
 	"github.com/ujay/barncat-sparks/internal/config"
@@ -22,8 +24,10 @@ import (
 // embedded interface), so an unexpected call fails loudly.
 type panelRadio struct {
 	cat.Radio
+	mu       sync.Mutex
 	aborts   int
 	abortErr error
+	stall    chan struct{} // SendAbort blocks until this closes
 	ptt      []bool
 	volume   []int
 	nr       []bool
@@ -33,7 +37,22 @@ type panelRadio struct {
 	rawErr   error
 }
 
-func (r *panelRadio) SendAbort() error           { r.aborts++; return r.abortErr }
+func (r *panelRadio) SendAbort() error {
+	if r.stall != nil {
+		<-r.stall
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.aborts++
+	return r.abortErr
+}
+
+func (r *panelRadio) abortCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.aborts
+}
+
 func (r *panelRadio) SetPTT(on bool) error       { r.ptt = append(r.ptt, on); return nil }
 func (r *panelRadio) SetVolume(_, lvl int) error { r.volume = append(r.volume, lvl); return nil }
 func (r *panelRadio) SetNR(on bool) error        { r.nr = append(r.nr, on); return nil }
@@ -44,7 +63,89 @@ func (r *panelRadio) Raw(cmd string) (string, error) {
 }
 
 func panelUI(r *panelRadio) *WebUI {
-	return &WebUI{running: true, cat: r, exec: controls.New(r)}
+	if r.raw == nil {
+		r.raw = map[string]string{"TQ": "TQ0"}
+	}
+	w := &WebUI{running: true, cat: r, exec: controls.New(r)}
+	w.panelRef.Store(&radioPanel{cat: r, volume: r, exec: w.exec})
+	return w
+}
+
+// stuckKeyer never finishes stopping, like a keyer blocked on its logger port.
+type stuckKeyer struct{ release chan struct{} }
+
+func (k stuckKeyer) StopKeying() { <-k.release }
+
+// shortUnkey cuts the unkey time limits for tests that run into them.
+func shortUnkey(t *testing.T) {
+	t.Helper()
+	old := defaultUnkeyLimits
+	defaultUnkeyLimits = unkeyLimits{cleanup: 50 * time.Millisecond, confirm: 50 * time.Millisecond, total: 200 * time.Millisecond}
+	t.Cleanup(func() { defaultUnkeyLimits = old })
+}
+
+// TestRadioUnkeyDespiteStuckKeyer: RX goes out even if the keyer can't stop,
+// and the operator is told that it may key again.
+func TestRadioUnkeyDespiteStuckKeyer(t *testing.T) {
+	shortUnkey(t)
+	r := &panelRadio{}
+	w := panelUI(r)
+	k := stuckKeyer{make(chan struct{})}
+	defer close(k.release)
+	w.panelRef.Load().wk = k
+	code, body := panelCall(w.handleRadioUnkey, http.MethodPost, "")
+	if r.abortCount() == 0 {
+		t.Error("no RX sent")
+	}
+	if code != http.StatusBadGateway || !strings.Contains(body, "may key again") {
+		t.Errorf("got %d %s; want 502 saying it may key again", code, body)
+	}
+}
+
+// TestRadioUnkeyStalledLink: a radio write that never returns must not hang
+// the button.
+func TestRadioUnkeyStalledLink(t *testing.T) {
+	shortUnkey(t)
+	r := &panelRadio{stall: make(chan struct{})}
+	defer close(r.stall)
+	code, body := panelCall(panelUI(r).handleRadioUnkey, http.MethodPost, "")
+	if code != http.StatusGatewayTimeout || !strings.Contains(body, "radio itself") {
+		t.Errorf("got %d %s; want 504 pointing at the radio", code, body)
+	}
+}
+
+// TestRadioUnkeyWhileStopHoldsLock: a Stop or Start that is stuck holds w.mu.
+func TestRadioUnkeyWhileStopHoldsLock(t *testing.T) {
+	r := &panelRadio{}
+	w := panelUI(r)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	done := make(chan int, 1)
+	go func() {
+		code, _ := panelCall(w.handleRadioUnkey, http.MethodPost, "")
+		done <- code
+	}()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Errorf("code %d, want 200", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Unkey waited for w.mu")
+	}
+}
+
+// TestRadioUnkeyNeedsConfirmation: a write that succeeds proves nothing about
+// a dead link, so only the radio's own TQ0 counts as unkeyed.
+func TestRadioUnkeyNeedsConfirmation(t *testing.T) {
+	shortUnkey(t)
+	for reply, want := range map[string]string{"": "did not confirm", "TQ1": "still transmitting"} {
+		r := &panelRadio{raw: map[string]string{"TQ": reply}}
+		code, body := panelCall(panelUI(r).handleRadioUnkey, http.MethodPost, "")
+		if code != http.StatusBadGateway || !strings.Contains(body, want) {
+			t.Errorf("TQ reply %q: got %d %s; want 502 with %q", reply, code, body, want)
+		}
+	}
 }
 
 func panelCall(h http.HandlerFunc, method, body string) (int, string) {
@@ -56,8 +157,8 @@ func panelCall(h http.HandlerFunc, method, body string) (int, string) {
 func TestRadioUnkeySendsAbort(t *testing.T) {
 	r := &panelRadio{}
 	code, _ := panelCall(panelUI(r).handleRadioUnkey, http.MethodPost, "")
-	if code != http.StatusOK || r.aborts != 1 {
-		t.Errorf("code %d, aborts %d; want 200, 1", code, r.aborts)
+	if code != http.StatusOK || r.aborts == 0 {
+		t.Errorf("code %d, aborts %d; want 200 and an abort", code, r.aborts)
 	}
 }
 
@@ -66,8 +167,8 @@ func TestRadioUnkeyReleasesHeldPTT(t *testing.T) {
 	w := panelUI(r)
 	w.exec.Handle(controls.Event{Action: "ptt"})
 	panelCall(w.handleRadioUnkey, http.MethodPost, "")
-	if !slices.Equal(r.ptt, []bool{true, false}) || r.aborts != 1 {
-		t.Errorf("ptt %v, aborts %d; want [true false], 1", r.ptt, r.aborts)
+	if !slices.Equal(r.ptt, []bool{true, false}) || r.aborts == 0 {
+		t.Errorf("ptt %v, aborts %d; want [true false] and an abort", r.ptt, r.aborts)
 	}
 }
 
@@ -82,7 +183,7 @@ func TestRadioUnkeyReportsAbortError(t *testing.T) {
 func TestRadioUnkeyNotRunning(t *testing.T) {
 	r := &panelRadio{}
 	w := panelUI(r)
-	w.running = false
+	w.panelRef.Store(nil)
 	code, _ := panelCall(w.handleRadioUnkey, http.MethodPost, "")
 	if code != http.StatusConflict || r.aborts != 0 {
 		t.Errorf("code %d, aborts %d; want 409, 0", code, r.aborts)
@@ -149,8 +250,8 @@ func TestRadioActionRejects(t *testing.T) {
 func TestRadioActionNotRunning(t *testing.T) {
 	r := &panelRadio{}
 	stopped, noExec := panelUI(r), panelUI(r)
-	stopped.running = false
-	noExec.exec = nil
+	stopped.panelRef.Store(nil)
+	noExec.panelRef.Load().exec = nil
 	for _, w := range []*WebUI{stopped, noExec} {
 		if code, _ := panelCall(w.handleRadioAction, http.MethodPost, `{"action":"nr"}`); code != http.StatusConflict {
 			t.Errorf("code %d, want 409", code)
@@ -169,14 +270,23 @@ func TestRadioStateNotRunning(t *testing.T) {
 
 func TestRadioStateParses(t *testing.T) {
 	r := &panelRadio{raw: map[string]string{"AG": "AG041", "BW": "BW0240"}}
-	w := panelUI(r)
-	code, body := panelCall(w.handleRadioState, http.MethodGet, "")
+	code, body := panelCall(panelUI(r).handleRadioState, http.MethodGet, "")
 	if want := `{"af":41,"bw_hz":2400}`; code != http.StatusOK || body != want {
 		t.Errorf("got %d %s, want 200 %s", code, body, want)
 	}
-	w.exec.Handle(controls.Event{Action: "filter_up"})
-	if !slices.Equal(r.filterBW, []int{2450}) {
-		t.Errorf("filterBW = %v, want [2450]", r.filterBW)
+}
+
+func TestRadioActionFilter(t *testing.T) {
+	r := &panelRadio{raw: map[string]string{"BW": "BW0240"}}
+	w := panelUI(r)
+	panelCall(w.handleRadioAction, http.MethodPost, `{"action":"filter_up"}`)
+	panelCall(w.handleRadioAction, http.MethodPost, `{"action":"filter_down"}`)
+	if !slices.Equal(r.filterBW, []int{2450, 2350}) {
+		t.Errorf("filterBW = %v, want [2450 2350]", r.filterBW)
+	}
+	r.raw["BW"] = "BW0600"
+	if code, body := panelCall(w.handleRadioAction, http.MethodPost, `{"action":"filter_up"}`); code != http.StatusBadGateway || !strings.Contains(body, "6000") {
+		t.Errorf("from 6000 Hz: got %d %s; want 502 naming the width", code, body)
 	}
 }
 
@@ -235,7 +345,7 @@ func TestRadioStateReadsVolumeTarget(t *testing.T) {
 	}
 	defer qk4.Close()
 	w := panelUI(&panelRadio{raw: map[string]string{"AG": "AG041", "BW": "BW0240"}})
-	w.qk4VolumeCat = qk4
+	w.panelRef.Load().volume = qk4
 	if _, body := panelCall(w.handleRadioState, http.MethodGet, ""); body != `{"af":12,"bw_hz":2400}` {
 		t.Errorf("body = %s, want QK4's af 12", body)
 	}
@@ -277,7 +387,7 @@ const document = {getElementById: id => els[id] ||= {disabled: true, value: '', 
 const $ = id => document.getElementById(id);
 const PANEL_BUTTONS = ['nrBtn', 'nbBtn', 'notchBtn', 'bandDownBtn', 'bandUpBtn'];
 const AF_SEND_MS = 1;
-let sparksRunning = true, panelRadio = 'off', afKnown = false, bwKnown = false, afNext = null, afSending = false;
+let sparksRunning = true, panelRadio = 'off', afKnown = false, bwKnown = false, afNext = null, afSending = false, afEdits = 0, panelReads = 0;
 `
 
 func runPanelJS(t *testing.T, fns []string, body string, out any) {
@@ -324,7 +434,7 @@ const snap = () => out.push({unkey: $('unkeyBtn').disabled, nr: $('nrBtn').disab
   bw: $('bwUpBtn').disabled, afText: $('afValue').textContent, bwText: $('bwValue').textContent, slider: $('afSlider').value});
 showPanelState({af: null, bw_hz: null}); snap();
 showPanelState({af: 41, bw_hz: 2400}); snap();
-afSending = true; showPanelState({af: 5, bw_hz: null}); snap();
+showPanelState({af: 5, bw_hz: null}, true); snap();
 sparksRunning = false; renderPanelControls(); snap();
 console.log(JSON.stringify(out));`, &got)
 	want := []map[string]any{
@@ -340,5 +450,30 @@ console.log(JSON.stringify(out));`, &got)
 				t.Errorf("step %d: %s = %v, want %v", i, k, got[i][k], v)
 			}
 		}
+	}
+}
+
+// TestPanelIgnoresOutdatedReads: a slow read must not undo a newer one, a
+// volume change made meanwhile, or a Stop.
+func TestPanelIgnoresOutdatedReads(t *testing.T) {
+	var got []string
+	runPanelJS(t, []string{"renderPanelControls", "showPanelState", "refreshPanel", "updatePanel"}, `
+const PANEL_TIMEOUT_MS = 1000, replies = [], out = [];
+const setPanelMsg = () => {}, setUnkeyMsg = () => {};
+const fetch = () => new Promise(r => replies.push(st => r({ok: true, json: async () => st})));
+const tick = () => new Promise(r => setTimeout(r, 2));
+const snap = () => out.push([$('afValue').textContent, $('bwValue').textContent, $('afSlider').disabled].join(' '));
+(async () => {
+  refreshPanel(); refreshPanel();
+  replies[1]({af: 20, bw_hz: 500}); await tick();
+  replies[0]({af: 10, bw_hz: 400}); await tick(); snap();
+  refreshPanel(); afEdits++; replies[2]({af: 1, bw_hz: 600}); await tick(); snap();
+  panelRadio = 'connected'; refreshPanel();
+  sparksRunning = false; updatePanel({running: false});
+  sparksRunning = true; replies[3]({af: 30, bw_hz: 700}); await tick(); renderPanelControls(); snap();
+  console.log(JSON.stringify(out));
+})();`, &got)
+	if want := []string{"20 500 Hz false", "20 600 Hz false", "— — true"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

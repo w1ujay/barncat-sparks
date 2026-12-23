@@ -29,24 +29,33 @@ func TestSetVolumeUsesVolumeTarget(t *testing.T) {
 	}
 }
 
-func TestSeedFilterBWThenUp(t *testing.T) {
-	r := &fakeRadio{}
+// TestStepFilterReadsWidthFirst: each step starts from the radio's own width,
+// which a band or mode change may have moved.
+func TestStepFilterReadsWidthFirst(t *testing.T) {
+	r := &fakeRadio{rawBW: "BW0270"}
 	e := New(r)
-	e.SeedFilterBW(2400)
-	e.Handle(Event{Action: "filter_up"})
-	if want := []int{2450}; !slices.Equal(r.filterBW, want) {
+	if err := e.StepFilter(50); err != nil {
+		t.Fatal(err)
+	}
+	r.rawBW = "BW0040"
+	if err := e.StepFilter(-50); err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{2750, 350}; !slices.Equal(r.filterBW, want) {
 		t.Errorf("filterBW = %v, want %v", r.filterBW, want)
 	}
 }
 
-func TestSeedFilterBWIgnoresOutOfRange(t *testing.T) {
-	for _, hz := range []int{0, 49, 4001} {
-		r := &fakeRadio{}
-		e := New(r)
-		e.SeedFilterBW(hz)
-		e.Handle(Event{Action: "filter_up"})
-		if want := []int{550}; !slices.Equal(r.filterBW, want) {
-			t.Errorf("after seed %d: filterBW = %v, want %v", hz, r.filterBW, want)
+// TestStepFilterRefusesUnusableWidth: with no width to step from, or one
+// outside the settable range (AM, FM), a step would jump the filter.
+func TestStepFilterRefusesUnusableWidth(t *testing.T) {
+	for _, reply := range []string{"", "BW?", "BW-240", "BW240", "BW0000", "BW0600"} {
+		r := &fakeRadio{rawBW: reply}
+		if err := New(r).StepFilter(50); err == nil {
+			t.Errorf("reply %q: no error", reply)
+		}
+		if len(r.filterBW) != 0 {
+			t.Errorf("reply %q: sent %v", reply, r.filterBW)
 		}
 	}
 }

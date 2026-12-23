@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Operate tab radio panel: Unkey, AF volume, filter width, NR/NB/notch, band up/down. Unkey drops TX and stops any CW, RTTY, tune carrier or PTT that Sparks is holding. Volume and filter show the radio's own values, and stay off until they've been read. It works with a K4, or a K3 through a remote Sparks
+- Operate tab radio panel: Unkey, AF volume, filter width, NR/NB/notch, band up/down. Unkey drops TX, stops any CW, RTTY, tune carrier or PTT that Sparks is holding, and drops the rest of a message the logger is still sending. It says the radio is unkeyed only once the radio confirms it. Volume and filter show the radio's own values, and stay off until they've been read. It works with a K4, or a K3 through a remote Sparks
 
 ## [0.4.0] - 2026-12-23
 

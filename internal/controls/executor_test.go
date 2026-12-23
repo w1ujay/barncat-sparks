@@ -26,6 +26,14 @@ type fakeRadio struct {
 	volDelay time.Duration // SetVolume to the maximum sleeps this long
 	volume   []int
 	filterBW []int
+	rawBW    string // reply to a BW query
+}
+
+func (r *fakeRadio) Raw(cmd string) (string, error) {
+	if cmd != "BW" {
+		panic("unexpected raw command " + cmd)
+	}
+	return r.rawBW, nil
 }
 
 func (r *fakeRadio) SetFilterBW(hz int) error {

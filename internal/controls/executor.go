@@ -7,6 +7,8 @@ package controls
 import (
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,21 +90,50 @@ func (e *Executor) volumeTarget() cat.Radio {
 }
 
 // SetVolume sets the main receiver's volume (0-60) on the volume target.
-func (e *Executor) SetVolume(level int) {
+func (e *Executor) SetVolume(level int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.volumeTarget().SetVolume(0, min(max(level, 0), 60))
+	return e.volumeTarget().SetVolume(0, min(max(level, 0), 60))
 }
 
-// SeedFilterBW records the radio's filter width, so filter_up and filter_down
-// step from it. It sends nothing and ignores widths adjustFilter can't produce.
-func (e *Executor) SeedFilterBW(hz int) {
-	if hz < 50 || hz > 4000 {
-		return
-	}
+// Filter widths adjustFilter can set, in Hz.
+const (
+	minFilterHz = 50
+	maxFilterHz = 4000
+)
+
+// StepFilter changes the filter width by deltaHz from the width the radio has
+// now. Unlike the filter_up and filter_down actions it reads the width first,
+// since a band or mode change may have moved it, and it refuses to step from a
+// width it can't read or can't set.
+func (e *Executor) StepFilter(deltaHz int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	hz, err := FilterWidth(e.cat)
+	if err != nil {
+		return err
+	}
+	if hz < minFilterHz || hz > maxFilterHz {
+		return fmt.Errorf("can't step the filter from %d Hz", hz)
+	}
 	e.filterBW = hz
+	e.adjustFilter(deltaHz)
+	return nil
+}
+
+// FilterWidth asks the radio for its filter width in Hz. The reply is
+// "BWnnnn", in 10 Hz units.
+func FilterWidth(r cat.Radio) (int, error) {
+	reply, err := r.Raw("BW")
+	if err != nil {
+		return 0, fmt.Errorf("filter width: %w", err)
+	}
+	digits, ok := strings.CutPrefix(reply, "BW")
+	n, err := strconv.ParseUint(digits, 10, 32) // refuses a sign
+	if !ok || err != nil || len(digits) != 4 {
+		return 0, fmt.Errorf("filter width: unexpected reply %q", reply)
+	}
+	return int(n) * 10, nil
 }
 
 // Handle runs one event.
@@ -504,11 +535,6 @@ func (e *Executor) adjustFilter(deltaHz int) {
 		e.filterBW = 500 // sensible CW default
 	}
 	e.filterBW += deltaHz
-	if e.filterBW < 50 {
-		e.filterBW = 50
-	}
-	if e.filterBW > 4000 {
-		e.filterBW = 4000
-	}
+	e.filterBW = min(max(e.filterBW, minFilterHz), maxFilterHz)
 	e.cat.SetFilterBW(e.filterBW)
 }

@@ -39,13 +39,14 @@ type WebUI struct {
 	running      bool
 	statusMsg    string
 	cat          cat.Radio
-	radioState   atomic.Value       // string: what watchRadio last saw
-	radioCancel  context.CancelFunc // ends watchRadio
-	qk4VolumeCat *cat.CATClient     // optional QK4 connection for volume routing
-	exec         *controls.Executor // runs actions for the radio panel, MIDI and the knob
-	knob         knobRunner         // the USB knob reader while Started
-	knobNote     string             // status text after the knob's live state: a start failure and ignored rows
-	knobLearnMu  sync.Mutex         // one Learn at a time
+	radioState   atomic.Value               // string: what watchRadio last saw
+	radioCancel  context.CancelFunc         // ends watchRadio
+	qk4VolumeCat *cat.CATClient             // optional QK4 connection for volume routing
+	exec         *controls.Executor         // runs actions for the radio panel, MIDI and the knob
+	panelRef     atomic.Pointer[radioPanel] // the Operate tab's radio panel while Started; read without mu
+	knob         knobRunner                 // the USB knob reader while Started
+	knobNote     string                     // status text after the knob's live state: a start failure and ignored rows
+	knobLearnMu  sync.Mutex                 // one Learn at a time
 	wk           *keyer.Winkeyer
 	midiDrv      *midi.MIDIDriver
 	midiLearnMu  sync.Mutex // one Learn at a time
@@ -378,27 +379,6 @@ func (w *WebUI) handleStart(rw http.ResponseWriter, r *http.Request) {
 		go w.radioServer.Run()
 	}
 
-	// Start WinKeyer if serial port selected
-	if w.config.SerialPort != "" {
-		w.wk = keyer.NewWinkeyer(w.cat)
-		w.wk.SetWPM(w.config.KeyerSpeed)
-		if err := w.wk.OpenSerial(w.config.SerialPort); err != nil {
-			// Fatal: roll back everything started above (servers, wattmeter,
-			// CAT) so a retry can bind the same listen addresses.
-			msg := fmt.Sprintf("Serial error: %v", err)
-			w.wk = nil
-			w.stopLocked()
-			w.statusMsg = msg
-			writeJSON(rw, statusResponse{Running: false, Message: w.statusMsg})
-			return
-		}
-		w.cat.SetSpeed(w.config.KeyerSpeed)
-		go w.wk.Run()
-		if w.config.ProtocolTrace {
-			w.wk.SetTrace(true)
-		}
-	}
-
 	// The Operate tab's radio panel, MIDI and the knob run actions on one executor.
 	w.exec = controls.New(w.cat)
 
@@ -417,6 +397,37 @@ func (w *WebUI) handleStart(rw http.ResponseWriter, r *http.Request) {
 			log.Printf("QK4 volume route: connected to %s", addr)
 		}
 	}
+	// The panel must be able to unkey from the moment anything can key.
+	panel := &radioPanel{cat: w.cat, volume: w.cat, exec: w.exec}
+	if w.qk4VolumeCat != nil {
+		panel.volume = w.qk4VolumeCat
+	}
+	if w.config.SerialPort != "" {
+		w.wk = keyer.NewWinkeyer(w.cat)
+		panel.wk = w.wk
+	}
+	w.panelRef.Store(panel)
+
+	// Start WinKeyer if serial port selected
+	if w.wk != nil {
+		w.wk.SetWPM(w.config.KeyerSpeed)
+		if err := w.wk.OpenSerial(w.config.SerialPort); err != nil {
+			// Fatal: roll back everything started above (servers, wattmeter,
+			// CAT) so a retry can bind the same listen addresses.
+			msg := fmt.Sprintf("Serial error: %v", err)
+			w.wk = nil
+			w.stopLocked()
+			w.statusMsg = msg
+			writeJSON(rw, statusResponse{Running: false, Message: w.statusMsg})
+			return
+		}
+		w.cat.SetSpeed(w.config.KeyerSpeed)
+		go w.wk.Run()
+		if w.config.ProtocolTrace {
+			w.wk.SetTrace(true)
+		}
+	}
+
 	if len(w.config.GetMIDIDevices()) > 0 {
 		w.midiDrv = midi.NewMIDIDriver(w.exec, w.config.ToMIDIConfig())
 		go func() {
@@ -544,6 +555,7 @@ func (w *WebUI) stopLocked() {
 		w.cat.Close()
 		w.cat = nil
 	}
+	w.panelRef.Store(nil) // last: Unkey must work while a Stop is stuck
 	w.running = false
 	w.statusMsg = "Stopped"
 }

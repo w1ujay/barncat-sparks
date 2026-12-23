@@ -2,73 +2,137 @@ package webui
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ujay/barncat-sparks/internal/cat"
 	"github.com/ujay/barncat-sparks/internal/controls"
-	"github.com/ujay/barncat-sparks/internal/keyer"
 )
 
 // panelActions are the executor actions the Operate tab may run, besides
-// volume. PTT is left out on purpose: the panel only ever unkeys.
+// volume and the filter steps. PTT is left out on purpose: the panel only ever
+// unkeys.
 var panelActions = map[string]bool{
 	"nr": true, "nb": true, "notch": true,
 	"band_up": true, "band_down": true,
-	"filter_up": true, "filter_down": true,
 }
 
-// radioPanel is what the panel drives, copied out so that no request holds
-// w.mu while it talks to the radio.
+const panelFilterStep = 50 // Hz
+
+// unkeyLimits bounds each part of Unkey. The page waits longer than total.
+type unkeyLimits struct {
+	cleanup time.Duration // for the keyer and a held PTT to stop
+	confirm time.Duration // for the radio to report receive
+	total   time.Duration
+}
+
+var defaultUnkeyLimits = unkeyLimits{cleanup: time.Second, confirm: 1500 * time.Millisecond, total: 4 * time.Second}
+
+// radioPanel is what the panel drives. Start publishes it in panelRef and Stop
+// withdraws it last, so the panel never waits for w.mu, which a stuck Start or
+// Stop holds.
 type radioPanel struct {
 	cat    cat.Radio
 	volume cat.Radio // where volume commands go: QK4 when routed, else cat
 	exec   *controls.Executor
-	wk     *keyer.Winkeyer
-}
-
-// panel returns the running radio, or false while stopped.
-func (w *WebUI) panel() (radioPanel, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.running || w.cat == nil {
-		return radioPanel{}, false
-	}
-	p := radioPanel{cat: w.cat, volume: w.cat, exec: w.exec, wk: w.wk}
-	if w.qk4VolumeCat != nil {
-		p.volume = w.qk4VolumeCat
-	}
-	return p, true
+	wk     interface{ StopKeying() } // nil without a WinKeyer port
 }
 
 func panelError(rw http.ResponseWriter, code int, msg string) {
 	writeJSONCode(rw, code, map[string]string{"error": msg})
 }
 
-// handleRadioUnkey drops TX whatever is holding it. The keyer and a held PTT
-// go first so nothing keys again after the final abort.
+// handleRadioUnkey drops TX whatever is holding it, and says it worked only
+// once the radio confirms.
 func (w *WebUI) handleRadioUnkey(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		panelError(rw, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	p, ok := w.panel()
-	if !ok {
+	p := w.panelRef.Load()
+	if p == nil {
 		panelError(rw, http.StatusConflict, "not running")
 		return
 	}
+	limits := defaultUnkeyLimits
+	var sent atomic.Bool
+	done := make(chan error, 1)
+	go func() { done <- p.unkey(limits, &sent) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			panelError(rw, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(rw, map[string]string{"status": "unkeyed"})
+	case <-time.After(limits.total):
+		msg := "the radio link is stuck. Unkey at the radio itself"
+		if sent.Load() {
+			msg = "RX was sent, but the radio link is stuck. Check the radio itself"
+		}
+		panelError(rw, http.StatusGatewayTimeout, msg)
+	}
+}
+
+// unkey sends RX before anything that could wait: the keyer may be blocked on
+// its logger port, and the executor on another radio link. It then stops both,
+// and sends RX again in case one of them keyed in between. sent is set once an
+// RX has been written.
+func (p *radioPanel) unkey(limits unkeyLimits, sent *atomic.Bool) error {
+	if p.cat.SendAbort() == nil {
+		sent.Store(true)
+	}
+
+	var stopping sync.WaitGroup
 	if p.wk != nil {
-		p.wk.StopKeying()
+		stopping.Go(p.wk.StopKeying)
 	}
 	if p.exec != nil {
-		p.exec.ReleasePTT("unkey button")
+		stopping.Go(func() { p.exec.ReleasePTT("unkey button") })
 	}
+	stopped := make(chan struct{})
+	go func() {
+		stopping.Wait()
+		close(stopped)
+	}()
+	clean := true
+	select {
+	case <-stopped:
+	case <-time.After(limits.cleanup):
+		clean = false
+	}
+
 	if err := p.cat.SendAbort(); err != nil {
-		panelError(rw, http.StatusBadGateway, err.Error())
-		return
+		return err
 	}
-	writeJSON(rw, map[string]string{"status": "unkeyed"})
+	sent.Store(true)
+	if err := confirmRX(p.cat, limits.confirm); err != nil {
+		return err
+	}
+	if !clean {
+		return errors.New("the radio is receiving, but Sparks couldn't stop its own keying and may key again. Stop the logger")
+	}
+	return nil
+}
+
+// confirmRX asks the radio until it reports receive. A write that succeeds
+// proves little: a dead link takes writes for a while.
+func confirmRX(r cat.Radio, limit time.Duration) error {
+	err := errors.New("RX was sent, but the radio did not confirm. Check the radio itself")
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		switch reply, _ := r.Raw("TQ"); reply {
+		case "TQ0":
+			return nil
+		case "TQ1":
+			err = errors.New("RX was sent, but the radio says it is still transmitting. Unkey at the radio itself")
+		}
+	}
+	return err
 }
 
 // handleRadioAction runs one panel control through the executor shared with
@@ -86,19 +150,31 @@ func (w *WebUI) handleRadioAction(rw http.ResponseWriter, r *http.Request) {
 		panelError(rw, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Action != "volume" && !panelActions[req.Action] {
+	var run func(*controls.Executor) error
+	switch {
+	case req.Action == "volume":
+		run = func(e *controls.Executor) error { return e.SetVolume(req.Value) }
+	case req.Action == "filter_up":
+		run = func(e *controls.Executor) error { return e.StepFilter(panelFilterStep) }
+	case req.Action == "filter_down":
+		run = func(e *controls.Executor) error { return e.StepFilter(-panelFilterStep) }
+	case panelActions[req.Action]:
+		run = func(e *controls.Executor) error {
+			e.Handle(controls.Event{Action: req.Action})
+			return nil
+		}
+	default:
 		panelError(rw, http.StatusBadRequest, "unknown action")
 		return
 	}
-	p, ok := w.panel()
-	if !ok || p.exec == nil {
+	p := w.panelRef.Load()
+	if p == nil || p.exec == nil {
 		panelError(rw, http.StatusConflict, "not running")
 		return
 	}
-	if req.Action == "volume" {
-		p.exec.SetVolume(req.Value)
-	} else {
-		p.exec.Handle(controls.Event{Action: req.Action})
+	if err := run(p.exec); err != nil {
+		panelError(rw, http.StatusBadGateway, err.Error())
+		return
 	}
 	writeJSON(rw, map[string]string{"status": "ok"})
 }
@@ -109,15 +185,13 @@ type radioPanelState struct {
 	BWHz *int `json:"bw_hz"`
 }
 
-// handleRadioState reads the panel's values, and gives the executor the filter
-// width so the next step starts from it.
 func (w *WebUI) handleRadioState(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		panelError(rw, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	p, ok := w.panel()
-	if !ok {
+	p := w.panelRef.Load()
+	if p == nil {
 		panelError(rw, http.StatusConflict, "not running")
 		return
 	}
@@ -127,35 +201,15 @@ func (w *WebUI) handleRadioState(rw http.ResponseWriter, r *http.Request) {
 			st.AF = &af
 		}
 	}
-	if reply, err := p.cat.Raw("BW"); err == nil {
-		if hz, ok := parseBW(reply); ok {
-			st.BWHz = &hz
-			if p.exec != nil {
-				p.exec.SeedFilterBW(hz)
-			}
-		}
+	if hz, err := controls.FilterWidth(p.cat); err == nil {
+		st.BWHz = &hz
 	}
 	writeJSON(rw, st)
 }
 
 // parseAG reads the main volume from "AGnnn" (000-060).
 func parseAG(reply string) (int, bool) {
-	n, ok := parseDigits(reply, "AG", 3)
-	return n, ok && n <= 60
-}
-
-// parseBW reads the filter width in Hz from "BWnnnn", in 10 Hz units.
-func parseBW(reply string) (int, bool) {
-	n, ok := parseDigits(reply, "BW", 4)
-	return n * 10, ok
-}
-
-// parseDigits reads a reply of exactly prefix plus width digits.
-func parseDigits(reply, prefix string, width int) (int, bool) {
-	s, ok := strings.CutPrefix(reply, prefix)
-	if !ok || len(s) != width {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(s, 10, 32) // refuses a sign
-	return int(n), err == nil
+	digits, ok := strings.CutPrefix(reply, "AG")
+	n, err := strconv.ParseUint(digits, 10, 32) // refuses a sign
+	return int(n), ok && err == nil && len(digits) == 3 && n <= 60
 }

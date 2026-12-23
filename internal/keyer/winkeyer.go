@@ -93,6 +93,11 @@ type Winkeyer struct {
 	bufferedPTT    bool               // PTT keyed by buffered command 0x18 and not yet released
 	rttyAirEnd     time.Time          // when the K4 finishes sending the text handed to it so far
 
+	// After StopKeying, what the host still sends of the stopped message is
+	// dropped (see dropHeldLocked). heldAt is when the last piece arrived.
+	held   bool
+	heldAt time.Time
+
 	// Protocol trace (verbose logging)
 	trace bool
 }
@@ -152,18 +157,42 @@ func (w *Winkeyer) Close() {
 	}
 }
 
+// stopQuiet is how long the host must send no keying before a stopped message
+// counts as over.
+const stopQuiet = time.Second
+
 // StopKeying stops everything the keyer may be keying, as the host's clear
 // buffer does: buffered CW, an RTTY bracket, a tune carrier or buffered PTT.
-// An idle or closed keyer sends nothing.
+// Unlike clear buffer, the host didn't ask for it and may still be sending the
+// message, so the rest of that message is dropped too. The radio is released
+// before the status byte goes out: a logger that stopped reading its port
+// would otherwise hold up the RX. An idle or closed keyer sends nothing.
 func (w *Winkeyer) StopKeying() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	log.Printf("WK: stop keying (panel)")
 	stop, statusChanged := w.stopKeyingLocked()
+	w.held, w.heldAt = true, time.Now()
+	w.sendStop(stop) // mu is held; that's fine, see stopKeyingLocked
 	if statusChanged {
 		w.sendStatusLocked()
 	}
-	log.Printf("WK: stop keying (panel)")
-	w.sendStop(stop) // mu is held; that's fine, see stopKeyingLocked
+}
+
+// dropHeldLocked reports whether to drop something from the host that would
+// key the radio, because it belongs to a message StopKeying stopped. The hold
+// ends when the host clears the buffer, resets, opens or closes, or has sent
+// no keying for stopQuiet. Must be called with w.mu held.
+func (w *Winkeyer) dropHeldLocked() bool {
+	if !w.held {
+		return false
+	}
+	if time.Since(w.heldAt) > stopQuiet {
+		w.held = false
+		return false
+	}
+	w.heldAt = time.Now()
+	return true
 }
 
 // SetTrace enables or disables verbose protocol tracing.
@@ -284,7 +313,7 @@ func (w *Winkeyer) processIdle(b byte) {
 
 	// ASCII character (0x20-0x7E)
 	if b >= 0x20 && b <= 0x7E {
-		if w.hostOpen {
+		if w.hostOpen && !w.dropHeldLocked() {
 			if w.rttyEnabled || w.rttyInBracket || b == '[' || b == ']' || b == '\\' {
 				w.handleRTTYChar(b)
 			} else {
@@ -318,6 +347,7 @@ func (w *Winkeyer) execAdmin() {
 	switch w.adminCode {
 	case 0x01: // Reset
 		w.hostOpen = false
+		w.held = false
 		// Stop first: stopKeyingLocked reads the RTTY/tune/CW state it clears,
 		// including a pending ] release that has no open bracket any more.
 		stop, _ := w.stopKeyingLocked()
@@ -327,12 +357,14 @@ func (w *Winkeyer) execAdmin() {
 
 	case 0x02: // Host Open
 		w.hostOpen = true
+		w.held = false
 		w.clearBuffer()
 		w.writeByte(byte(WKVersion))
 		log.Printf("WK: host open → version %d", WKVersion)
 
 	case 0x03: // Host Close
 		w.hostOpen = false
+		w.held = false
 		// Stop first, as in Reset: the logger is leaving, so nothing it
 		// started — CW, RTTY, a pending ] release, a tune carrier — stays keyed.
 		stop, _ := w.stopKeyingLocked()
@@ -463,6 +495,7 @@ func (w *Winkeyer) execCommand() {
 
 	case 0x0A: // Clear buffer
 		// Stops CW, an RTTY bracket or its pending ] release, and a tune carrier.
+		w.held = false
 		stop, statusChanged := w.stopKeyingLocked()
 		if statusChanged {
 			w.sendStatusLocked()
@@ -471,7 +504,7 @@ func (w *Winkeyer) execCommand() {
 		w.sendStop(stop) // mu is held; that's fine, see stopKeyingLocked
 
 	case 0x0B: // Key immediate (tune)
-		if len(w.params) > 0 {
+		if len(w.params) > 0 && !(w.params[0] != 0 && w.dropHeldLocked()) {
 			w.tuning = w.params[0] != 0
 			log.Printf("WK: key immediate = %v", w.tuning)
 			// Synchronous under mu (not a goroutine), so tune on and tune off
@@ -521,6 +554,9 @@ func (w *Winkeyer) execCommand() {
 			w.needBytes = 2
 			return
 		}
+		if w.dropHeldLocked() {
+			return // it would move the next message onto stale characters
+		}
 		switch sub {
 		case 0x00: // Reset buffer pointer to start
 			w.reclaimDrainedBuffer()
@@ -566,8 +602,7 @@ func (w *Winkeyer) execCommand() {
 	case 0x18: // Buffered PTT
 		// Sent synchronously under mu, like tune, so on and off reach the
 		// radio in order and every stop path sees the PTT it must release.
-		if len(w.params) > 0 {
-			on := w.params[0] != 0
+		if on := w.params[0] != 0; !on || !w.dropHeldLocked() {
 			w.bufferedPTT = on
 			w.cat.SetPTT(on)
 		}
@@ -579,7 +614,7 @@ func (w *Winkeyer) execCommand() {
 		// Could insert a pause in the echo stream
 
 	case 0x1B: // Merge (prosign)
-		if len(w.params) >= 2 {
+		if len(w.params) >= 2 && !w.dropHeldLocked() {
 			// Send both chars without inter-character gap
 			// For our purposes, just buffer them normally
 			w.bufferChar(w.params[0])
