@@ -1,6 +1,6 @@
-# Sparks on the k3-site Pi (remote K3)
+# Sparks on the k3-site Pi (remote K3, experimental)
 
-> **Not yet tested on a real K3.** Treat this guide as a plan until the checks below pass.
+> **Experimental: not yet tested on a real K3.** Treat this guide as a plan until the checks below pass.
 
 Replace `<pi-tailnet-ip>` throughout with your Pi's tailnet address, including in `deploy/barncat-sparks.service`. The service won't start until you do.
 

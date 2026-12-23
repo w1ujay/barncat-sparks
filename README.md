@@ -1,6 +1,6 @@
 # BarnCat Sparks
 
-WinKeyer3 emulator and MIDI controller for the Elecraft K4 radio, with remote support for the K3.
+WinKeyer3 emulator and MIDI controller for the Elecraft K4 radio, with experimental remote support for the K3.
 
 BarnCat Sparks bridges contest logging software (N1MM Logger, etc.) that speaks the K1EL WinKeyer binary serial protocol to a K4 radio via TCP CAT commands. It also supports MIDI controllers (e.g., Numark DJ2GO2) and a USB tuning knob for hands-on control of VFO tuning, volume, band switching, PTT, and more.
 
@@ -208,9 +208,9 @@ A DROK/iWit USB knob can run the same actions as MIDI through **Knob** mapping r
 
 Under Options, **Route MIDI volume to QK4** sends MIDI volume to a QK4 instead of the radio.
 
-## Remote K3
+## Remote K3 (experimental)
 
-> **Not yet tested on a real K3.** This feature is built and passes its automated tests, but it hasn't been tried on the air.
+> **Experimental: not yet tested on a real K3.** This feature is built and passes its automated tests, but it hasn't been tried on the air.
 
 Sparks can run headless on a Raspberry Pi next to an Elecraft K3 and present it over the tailnet as a K4, so home Sparks and N1MM connect to it the same way:
 

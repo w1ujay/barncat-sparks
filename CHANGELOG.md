@@ -6,8 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Added
-- Remote K3: run Sparks headless on a Raspberry Pi next to an Elecraft K3 (`-radio-model k3`) and connect home Sparks and N1MM (set to K4) to it over the tailnet like a K4 — CW from N1MM, knob/MIDI controls, and frequency/mode readback. See `docs/pi-setup.md`
+- Remote K3 (experimental, not yet tested on a real K3): run Sparks headless on a Raspberry Pi next to an Elecraft K3 (`-radio-model k3`) and connect home Sparks and N1MM (set to K4) to it over the tailnet like a K4 — CW from N1MM, knob/MIDI controls, and frequency/mode readback. See `docs/pi-setup.md`
 - Linux arm64 release build for the Pi
 - MIDI Learn: CC and Note On mapping rows have a Learn button, as Knob rows do. Click it, then press or move the control on your DJ2GO2 or other MIDI controller within 10 seconds, and the row's type, channel and number fill in. It works running or stopped, and a press used for Learn doesn't run that control's action
 - Config backups: each save keeps the previous settings in `sparks-config-backups` (last 20), with a Restore control at the bottom of Settings
@@ -18,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - On Windows, opening Sparks a second time with the same config now shows "already running" and exits, so a second window can't save over your settings. A copy using its own `-config` file still runs
 
 ### Security
-- Built with Go 1.27.3, which fixes standard-library vulnerabilities reported by govulncheck
+- Built with Go 1.27.5, which fixes standard-library vulnerabilities reported by govulncheck
 - The local web UI now refuses requests that didn't come from its own page, so a website open on the same PC can't change settings, start or stop Sparks, or read the K4 password and hearth token
 
 ### Changed
