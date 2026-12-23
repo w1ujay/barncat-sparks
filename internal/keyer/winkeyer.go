@@ -152,6 +152,20 @@ func (w *Winkeyer) Close() {
 	}
 }
 
+// StopKeying stops everything the keyer may be keying, as the host's clear
+// buffer does: buffered CW, an RTTY bracket, a tune carrier or buffered PTT.
+// An idle or closed keyer sends nothing.
+func (w *Winkeyer) StopKeying() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	stop, statusChanged := w.stopKeyingLocked()
+	if statusChanged {
+		w.sendStatusLocked()
+	}
+	log.Printf("WK: stop keying (panel)")
+	w.sendStop(stop) // mu is held; that's fine, see stopKeyingLocked
+}
+
 // SetTrace enables or disables verbose protocol tracing.
 func (w *Winkeyer) SetTrace(enabled bool) {
 	w.mu.Lock()
