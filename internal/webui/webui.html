@@ -331,6 +331,7 @@ let knobState = '';   // last /api/knob/status: connected, not_set_up, not_conne
 const pendingLearns = new Map(); // mapping row → AbortController of its waiting Learn
 let statusPoll = null;
 let sparksRunning = false;
+let sparksStarting = false; // Start was pressed and hasn't replied
 let hearthIdentity = null;  // last successful whoami for the saved station; decides the station controls
 let hearthIdentityRes = null; // last whoami reply for the saved station (identity or {error})
 let savedHearth = null;       // {url, replica_url, token} the station was last started with
@@ -891,9 +892,18 @@ async function doStart() {
   });
   startHearth(cfg.hearth_url);
 
-  const resp = await fetch('/api/start', {method: 'POST'});
-  const status = await resp.json();
-  applyStatus(status);
+  // The keyer can key before Start replies, so Unkey is on from here.
+  sparksStarting = true;
+  renderPanelControls();
+  try {
+    const resp = await fetch('/api/start', {method: 'POST'});
+    const status = await resp.json();
+    sparksStarting = false;
+    applyStatus(status);
+  } finally {
+    sparksStarting = false;
+    renderPanelControls();
+  }
 }
 
 async function doStop() {
@@ -962,7 +972,7 @@ let unkeyPresses = 0;
 
 function renderPanelControls() {
   const el = id => document.getElementById(id);
-  el('unkeyBtn').disabled = !sparksRunning;
+  el('unkeyBtn').disabled = !sparksRunning && !sparksStarting;
   for (const id of PANEL_BUTTONS) el(id).disabled = !sparksRunning;
   el('afSlider').disabled = !sparksRunning || !afKnown;
   el('bwDownBtn').disabled = el('bwUpBtn').disabled = !sparksRunning || !bwKnown;

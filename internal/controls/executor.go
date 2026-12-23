@@ -117,8 +117,7 @@ func (e *Executor) StepFilter(deltaHz int) error {
 		return fmt.Errorf("can't step the filter from %d Hz", hz)
 	}
 	e.filterBW = hz
-	e.adjustFilter(deltaHz)
-	return nil
+	return e.adjustFilter(deltaHz)
 }
 
 // FilterWidth asks the radio for its filter width in Hz. The reply is
@@ -530,11 +529,11 @@ func (e *Executor) adjustRFGain(recv int, delta int) {
 
 // adjustFilter changes the filter bandwidth by deltaHz. Tracks the width
 // locally (defaults to 500 Hz if unknown). Must be called with e.mu held.
-func (e *Executor) adjustFilter(deltaHz int) {
+func (e *Executor) adjustFilter(deltaHz int) error {
 	if e.filterBW == 0 {
 		e.filterBW = 500 // sensible CW default
 	}
 	e.filterBW += deltaHz
 	e.filterBW = min(max(e.filterBW, minFilterHz), maxFilterHz)
-	e.cat.SetFilterBW(e.filterBW)
+	return e.cat.SetFilterBW(e.filterBW)
 }

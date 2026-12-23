@@ -152,3 +152,62 @@ func TestStopKeyingHoldEndsWhenQuiet(t *testing.T) {
 	feed(wk, "E")
 	expectCmd(t, cmds, "KY E")
 }
+
+// stopMidRTTY stops keying inside an open RTTY bracket.
+func stopMidRTTY(t *testing.T) (*Winkeyer, chan string) {
+	t.Helper()
+	wk, _, cmds := newTestWK(t)
+	feed(wk, "\x00\x13\x80\x00[FIRST")
+	expectCmd(t, cmds, "TX")
+	wk.StopKeying()
+	for {
+		select {
+		case cmd := <-cmds:
+			if cmd == "RX" {
+				// Abort and PTT release are both RX; take whatever follows at once.
+				for {
+					select {
+					case <-cmds:
+						continue
+					case <-time.After(100 * time.Millisecond):
+					}
+					return wk, cmds
+				}
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("no RX after StopKeying")
+		}
+	}
+}
+
+// TestStopKeyingDropsRestOfRTTY: a line end inside the stopped bracket is
+// text, not the clear buffer command that ends the hold, even after a second
+// press.
+func TestStopKeyingDropsRestOfRTTY(t *testing.T) {
+	for name, rest := range map[string]string{
+		"LF":              "\n[REST]",
+		"CR LF":           "\r\nMORE\r\n[REST]",
+		"in next bracket": " A] [B\nC]",
+	} {
+		for presses := 1; presses <= 2; presses++ {
+			wk, cmds := stopMidRTTY(t)
+			if presses == 2 {
+				wk.StopKeying()
+			}
+			feed(wk, rest)
+			select {
+			case cmd := <-cmds:
+				t.Errorf("%s, %d presses: unexpected CAT command %q", name, presses, cmd)
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// TestStopKeyingClearAfterRTTYBracket: once the stopped bracket has closed, a
+// clear buffer is a command again and the next message goes out.
+func TestStopKeyingClearAfterRTTYBracket(t *testing.T) {
+	wk, cmds := stopMidRTTY(t)
+	feed(wk, " REST]\x0a[NEW]")
+	expectCmd(t, cmds, "TX")
+}

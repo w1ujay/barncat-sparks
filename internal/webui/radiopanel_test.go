@@ -387,7 +387,7 @@ const document = {getElementById: id => els[id] ||= {disabled: true, value: '', 
 const $ = id => document.getElementById(id);
 const PANEL_BUTTONS = ['nrBtn', 'nbBtn', 'notchBtn', 'bandDownBtn', 'bandUpBtn'];
 const AF_SEND_MS = 1;
-let sparksRunning = true, panelRadio = 'off', afKnown = false, bwKnown = false, afNext = null, afSending = false, afEdits = 0, panelReads = 0;
+let sparksRunning = true, panelRadio = 'off', afKnown = false, bwKnown = false, afNext = null, afSending = false, afEdits = 0, panelReads = 0, sparksStarting = false;
 `
 
 func runPanelJS(t *testing.T, fns []string, body string, out any) {
@@ -475,5 +475,28 @@ const snap = () => out.push([$('afValue').textContent, $('bwValue').textContent,
 })();`, &got)
 	if want := []string{"20 500 Hz false", "20 600 Hz false", "— — true"}; !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestUnkeyEnabledWhileStarting: the keyer can key before Start replies, and a
+// stuck Start may never reply. A failed Start turns the button off again.
+func TestUnkeyEnabledWhileStarting(t *testing.T) {
+	var got []bool
+	runPanelJS(t, []string{"renderPanelControls", "doStart"}, `
+sparksRunning = false;
+const out = [], replies = [];
+const gatherConfig = () => ({}), startHearth = () => {}, applyStatus = s => { sparksRunning = s.running; renderPanelControls(); };
+const fetch = () => new Promise((res, rej) => replies.push({res, rej}));
+const tick = () => new Promise(r => setTimeout(r, 2));
+const snap = () => out.push($('unkeyBtn').disabled, $('nrBtn').disabled);
+(async () => {
+  renderPanelControls();
+  doStart(); await tick(); replies[0].res({}); await tick(); snap();
+  replies[1].res({json: async () => ({running: false})}); await tick(); snap();
+  doStart().catch(() => {}); await tick(); replies[2].rej(new Error('gone')); await tick(); snap();
+  console.log(JSON.stringify(out));
+})();`, &got)
+	if want := []bool{false, true, true, true, true, true}; !slices.Equal(got, want) {
+		t.Errorf("unkey, nr disabled = %v, want %v", got, want)
 	}
 }

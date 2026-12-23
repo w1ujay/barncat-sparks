@@ -1,6 +1,7 @@
 package controls
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -57,5 +58,13 @@ func TestStepFilterRefusesUnusableWidth(t *testing.T) {
 		if len(r.filterBW) != 0 {
 			t.Errorf("reply %q: sent %v", reply, r.filterBW)
 		}
+	}
+}
+
+func TestStepFilterReportsWriteError(t *testing.T) {
+	down := errors.New("link down")
+	r := &fakeRadio{rawBW: "BW0240", bwErr: down}
+	if err := New(r).StepFilter(50); !errors.Is(err, down) {
+		t.Errorf("err = %v, want %v", err, down)
 	}
 }

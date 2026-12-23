@@ -27,6 +27,7 @@ type fakeRadio struct {
 	volume   []int
 	filterBW []int
 	rawBW    string // reply to a BW query
+	bwErr    error  // SetFilterBW's result
 }
 
 func (r *fakeRadio) Raw(cmd string) (string, error) {
@@ -40,7 +41,7 @@ func (r *fakeRadio) SetFilterBW(hz int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.filterBW = append(r.filterBW, hz)
-	return nil
+	return r.bwErr
 }
 
 func (r *fakeRadio) SetVolume(recv, level int) error {

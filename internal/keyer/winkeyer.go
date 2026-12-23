@@ -95,8 +95,11 @@ type Winkeyer struct {
 
 	// After StopKeying, what the host still sends of the stopped message is
 	// dropped (see dropHeldLocked). heldAt is when the last piece arrived.
-	held   bool
-	heldAt time.Time
+	// heldRTTY means the host is inside a dropped [...] bracket, where a line
+	// end is text and not a command.
+	held     bool
+	heldAt   time.Time
+	heldRTTY bool
 
 	// Protocol trace (verbose logging)
 	trace bool
@@ -171,6 +174,9 @@ func (w *Winkeyer) StopKeying() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	log.Printf("WK: stop keying (panel)")
+	// Read before the stop closes the bracket. A second press finds it already
+	// closed, but the host may still be inside it.
+	w.heldRTTY = w.rttyInBracket || (w.dropHeldLocked() && w.heldRTTY)
 	stop, statusChanged := w.stopKeyingLocked()
 	w.held, w.heldAt = true, time.Now()
 	w.sendStop(stop) // mu is held; that's fine, see stopKeyingLocked
@@ -296,6 +302,11 @@ func (w *Winkeyer) processIdle(b byte) {
 			}
 			return
 		}
+		// Likewise inside a bracket StopKeying stopped: an LF taken as clear
+		// buffer would end the hold and let the rest of the message key.
+		if (b == 0x0D || b == 0x0A) && w.heldRTTY && w.dropHeldLocked() {
+			return
+		}
 		w.cmdByte = b
 		w.params = nil
 		n := paramCount(b)
@@ -313,7 +324,16 @@ func (w *Winkeyer) processIdle(b byte) {
 
 	// ASCII character (0x20-0x7E)
 	if b >= 0x20 && b <= 0x7E {
-		if w.hostOpen && !w.dropHeldLocked() {
+		if w.hostOpen {
+			if w.dropHeldLocked() {
+				switch b {
+				case '[':
+					w.heldRTTY = true
+				case ']':
+					w.heldRTTY = false
+				}
+				return
+			}
 			if w.rttyEnabled || w.rttyInBracket || b == '[' || b == ']' || b == '\\' {
 				w.handleRTTYChar(b)
 			} else {
