@@ -87,6 +87,24 @@ func (e *Executor) volumeTarget() cat.Radio {
 	return e.cat
 }
 
+// SetVolume sets the main receiver's volume (0-60) on the volume target.
+func (e *Executor) SetVolume(level int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.volumeTarget().SetVolume(0, min(max(level, 0), 60))
+}
+
+// SeedFilterBW records the radio's filter width, so filter_up and filter_down
+// step from it. It sends nothing and ignores widths adjustFilter can't produce.
+func (e *Executor) SeedFilterBW(hz int) {
+	if hz < 50 || hz > 4000 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.filterBW = hz
+}
+
 // Handle runs one event.
 func (e *Executor) Handle(ev Event) {
 	e.mu.Lock()

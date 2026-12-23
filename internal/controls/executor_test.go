@@ -25,6 +25,14 @@ type fakeRadio struct {
 
 	volDelay time.Duration // SetVolume to the maximum sleeps this long
 	volume   []int
+	filterBW []int
+}
+
+func (r *fakeRadio) SetFilterBW(hz int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.filterBW = append(r.filterBW, hz)
+	return nil
 }
 
 func (r *fakeRadio) SetVolume(recv, level int) error {
