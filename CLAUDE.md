@@ -78,6 +78,7 @@ internal/
     hearth.go                # /api/hearth/* — hearth status + K4/power-save/WoL controls
     knob.go                  # /api/knob/* — knob status and Learn; knob start in Start
     radiolink.go             # watchRadio: is the radio answering, for the Operate tab
+    radiopanel.go            # /api/radio/* — Operate-tab unkey, volume, filter, toggles
     update.go                # /api/update, /open, /install — release check and self-update
     midilearn.go             # /api/midi/learn — MIDI Learn, via the driver or LearnOnce
     backup.go                # localOnly request guard; /api/config/backups and /restore
