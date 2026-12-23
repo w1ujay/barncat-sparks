@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -252,5 +253,92 @@ func TestStartWithoutInputsServesPanel(t *testing.T) {
 	}
 	if code, body := panelCall(w.handleRadioAction, http.MethodPost, `{"action":"volume","value":20}`); code != http.StatusOK {
 		t.Errorf("volume: %d %s", code, body)
+	}
+}
+
+// TestIndexWiresRadioPanel guards the Operate tab's radio panel.
+func TestIndexWiresRadioPanel(t *testing.T) {
+	_, body := panelCall((&WebUI{}).handleIndex, http.MethodGet, "")
+	for _, want := range []string{
+		`id="radioPanel"`, `id="unkeyBtn"`, `id="afSlider"`, `id="bwValue"`, `id="radioPanelMsg"`,
+		`'/api/radio/unkey'`, `'/api/radio/action'`, `'/api/radio/state'`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("webui.html missing %s", want)
+		}
+	}
+}
+
+// panelPage stands in for the page: elements by id, and a radioFetch the test
+// controls.
+const panelPage = `
+const els = {};
+const document = {getElementById: id => els[id] ||= {disabled: true, value: '', textContent: '', className: ''}};
+const $ = id => document.getElementById(id);
+const PANEL_BUTTONS = ['nrBtn', 'nbBtn', 'notchBtn', 'bandDownBtn', 'bandUpBtn'];
+const AF_SEND_MS = 1;
+let sparksRunning = true, panelRadio = 'off', afKnown = false, bwKnown = false, afNext = null, afSending = false;
+`
+
+func runPanelJS(t *testing.T, fns []string, body string, out any) {
+	t.Helper()
+	if err := json.Unmarshal(runJS(t, fns, panelPage+body, nil), out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPanelVolumeSendsInOrder: sends never overlap, steps in between are
+// skipped, and the last position always goes out.
+func TestPanelVolumeSendsInOrder(t *testing.T) {
+	var got struct {
+		Sent    []int
+		Overlap bool
+	}
+	runPanelJS(t, []string{"sendVolume"}, `
+const sent = []; let busy = false, overlap = false;
+function radioAction(a, v) {
+  if (busy) overlap = true;
+  busy = true; sent.push(v);
+  return new Promise(r => setTimeout(() => { busy = false; r(true); }, 5));
+}
+(async () => {
+  for (const v of [10, 11, 12, 13]) sendVolume(v);
+  await new Promise(r => setTimeout(r, 60));
+  sendVolume(20);
+  await new Promise(r => setTimeout(r, 60));
+  console.log(JSON.stringify({Sent: sent, Overlap: overlap}));
+})();`, &got)
+	if !slices.Equal(got.Sent, []int{10, 13, 20}) || got.Overlap {
+		t.Errorf("sent %v, overlap %v; want [10 13 20], false", got.Sent, got.Overlap)
+	}
+}
+
+// TestPanelControlsWaitForReadback: volume and filter stay off until their
+// values are known, so the first touch can't jump the radio's setting. Unkey
+// only needs Sparks running.
+func TestPanelControlsWaitForReadback(t *testing.T) {
+	var got []map[string]any
+	runPanelJS(t, []string{"renderPanelControls", "showPanelState"}, `
+const out = [];
+const snap = () => out.push({unkey: $('unkeyBtn').disabled, nr: $('nrBtn').disabled, af: $('afSlider').disabled,
+  bw: $('bwUpBtn').disabled, afText: $('afValue').textContent, bwText: $('bwValue').textContent, slider: $('afSlider').value});
+showPanelState({af: null, bw_hz: null}); snap();
+showPanelState({af: 41, bw_hz: 2400}); snap();
+afSending = true; showPanelState({af: 5, bw_hz: null}); snap();
+sparksRunning = false; renderPanelControls(); snap();
+console.log(JSON.stringify(out));`, &got)
+	want := []map[string]any{
+		{"unkey": false, "nr": false, "af": true, "bw": true, "afText": "—", "bwText": "—", "slider": ""},
+		{"unkey": false, "nr": false, "af": false, "bw": false, "afText": "41", "bwText": "2400 Hz", "slider": 41.0},
+		// Mid-drag, a reply must not pull the slider back.
+		{"unkey": false, "nr": false, "af": false, "bw": false, "afText": "41", "bwText": "—", "slider": 41.0},
+		{"unkey": true, "nr": true, "af": true, "bw": true, "afText": "41", "bwText": "—", "slider": 41.0},
+	}
+	for i := range want {
+		for k, v := range want[i] {
+			if got[i][k] != v {
+				t.Errorf("step %d: %s = %v, want %v", i, k, got[i][k], v)
+			}
+		}
 	}
 }

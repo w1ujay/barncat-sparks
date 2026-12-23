@@ -88,6 +88,12 @@ a{color:#569cd6}
 .radio-link.connected{color:#4ec9b0}
 .radio-link.no_reply{color:#d7ba7d}
 .radio-link.lost{color:#f48771}
+.unkey-btn{display:block;width:100%;padding:12px;font-size:1.1em;font-weight:600;margin-bottom:10px}
+.panel-row{display:grid;grid-template-columns:130px 1fr auto;gap:8px;align-items:center;margin-bottom:8px}
+.panel-row label{margin-bottom:0}
+.panel-row input[type="range"]{padding:0}
+.panel-value{font-size:0.9em;min-width:60px;text-align:right}
+.panel-btns{display:flex;flex-wrap:wrap;gap:6px}
 .update-bar{margin-bottom:12px;padding:6px 12px;background:#252526;border:1px solid #333;
   border-radius:3px;font-size:0.9em;display:flex;align-items:center;gap:10px}
 .update-bar button{padding:3px 10px;font-size:0.9em}
@@ -119,6 +125,32 @@ a{color:#569cd6}
 
 <div class="status-bar" id="statusBar">Status: Stopped</div>
 <div class="radio-link" id="radioLink">Radio: Not connected</div>
+
+<h2>Radio</h2>
+<div id="radioPanel">
+  <button id="unkeyBtn" class="danger unkey-btn" onclick="unkeyRadio()" disabled>Unkey</button>
+  <div class="panel-row">
+    <label for="afSlider">AF volume</label>
+    <input id="afSlider" type="range" min="0" max="60" value="0" oninput="onVolumeInput()" onchange="onVolumeInput()" disabled>
+    <span class="panel-value" id="afValue">—</span>
+  </div>
+  <div class="panel-row">
+    <span class="station-label">Filter width</span>
+    <div class="panel-btns">
+      <button id="bwDownBtn" class="secondary" onclick="stepFilter('filter_down')" disabled>Narrower</button>
+      <button id="bwUpBtn" class="secondary" onclick="stepFilter('filter_up')" disabled>Wider</button>
+    </div>
+    <span class="panel-value" id="bwValue">—</span>
+  </div>
+  <div class="panel-btns">
+    <button id="nrBtn" class="secondary" onclick="radioAction('nr')" disabled>NR</button>
+    <button id="nbBtn" class="secondary" onclick="radioAction('nb')" disabled>NB</button>
+    <button id="notchBtn" class="secondary" onclick="radioAction('notch')" disabled>Notch</button>
+    <button id="bandDownBtn" class="secondary" onclick="radioAction('band_down')" disabled>Band −</button>
+    <button id="bandUpBtn" class="secondary" onclick="radioAction('band_up')" disabled>Band +</button>
+  </div>
+  <div class="station-note" id="radioPanelMsg" role="status"></div>
+</div>
 
 <div id="stationSection" hidden>
 <h2>Station</h2>
@@ -399,7 +431,10 @@ function showTab(name) {
   document.getElementById('settingsView').hidden = operate;
   document.getElementById('tabOperate').className = operate ? 'active' : '';
   document.getElementById('tabSettings').className = operate ? '' : 'active';
-  if (operate) wolTick();
+  if (operate) {
+    wolTick();
+    refreshPanel();
+  }
 }
 
 function setSaveMsg(text, isError) {
@@ -872,6 +907,7 @@ function applyStatus(s) {
   document.getElementById('startBtn').disabled = s.running;
   document.getElementById('stopBtn').disabled = !s.running;
   renderRadio(s);
+  updatePanel(s);
   renderUpdate();
 
   if (s.running && !statusPoll) {
@@ -905,6 +941,124 @@ function renderRadio(s) {
   const el = document.getElementById('radioLink');
   el.textContent = 'Radio: ' + RADIO_TEXT[state];
   el.className = 'radio-link ' + state;
+}
+
+// --- Radio panel ---
+
+const PANEL_BUTTONS = ['nrBtn', 'nbBtn', 'notchBtn', 'bandDownBtn', 'bandUpBtn'];
+const AF_SEND_MS = 100;  // gap between volume sends while dragging
+let panelRadio = 'off';  // the radio link state the panel last saw
+let afKnown = false;     // the radio's volume has been read since Start
+let bwKnown = false;     // likewise its filter width
+let afNext = null;       // newest slider position not yet sent
+let afSending = false;
+
+function renderPanelControls() {
+  const el = id => document.getElementById(id);
+  el('unkeyBtn').disabled = !sparksRunning;
+  for (const id of PANEL_BUTTONS) el(id).disabled = !sparksRunning;
+  el('afSlider').disabled = !sparksRunning || !afKnown;
+  el('bwDownBtn').disabled = el('bwUpBtn').disabled = !sparksRunning || !bwKnown;
+}
+
+// showPanelState shows what the radio reported. A volume read while the slider
+// is being dragged is already out of date, so it is dropped.
+function showPanelState(st) {
+  if (!afSending) {
+    if (st.af !== null) {
+      afKnown = true;
+      document.getElementById('afSlider').value = st.af;
+    }
+    document.getElementById('afValue').textContent = st.af === null ? '—' : String(st.af);
+  }
+  if (st.bw_hz !== null) bwKnown = true;
+  document.getElementById('bwValue').textContent = st.bw_hz === null ? '—' : st.bw_hz + ' Hz';
+  renderPanelControls();
+}
+
+// updatePanel follows the status poll, and reads the radio again whenever its
+// link state changes: at Start, and once a silent radio answers.
+function updatePanel(s) {
+  const link = s.running ? s.radio : 'off';
+  if (link !== panelRadio) {
+    panelRadio = link;
+    if (s.running) {
+      refreshPanel();
+    } else {
+      afKnown = bwKnown = false;
+      showPanelState({af: null, bw_hz: null});
+      setPanelMsg('');
+    }
+  }
+  renderPanelControls();
+}
+
+async function refreshPanel() {
+  if (!sparksRunning) return;
+  let st = {af: null, bw_hz: null};
+  try {
+    const resp = await fetch('/api/radio/state');
+    if (resp.ok) st = await resp.json();
+  } catch(e) { /* shown as unknown */ }
+  if (sparksRunning) showPanelState(st);
+}
+
+function setPanelMsg(text, isError) {
+  const el = document.getElementById('radioPanelMsg');
+  el.textContent = text;
+  el.className = 'station-note' + (isError ? ' error' : '');
+}
+
+// radioPost sends a panel command and reports whether it worked.
+async function radioPost(path, body, failText) {
+  try {
+    const resp = await fetch(path, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+    });
+    if (resp.ok) return true;
+    const data = await resp.json();
+    setPanelMsg(failText + ': ' + data.error, true);
+  } catch(e) {
+    setPanelMsg(failText + ': ' + e.message, true);
+  }
+  return false;
+}
+
+// unkeyRadio leaves the button enabled throughout, so it can be pressed again.
+async function unkeyRadio() {
+  setPanelMsg('Unkeying…');
+  if (await radioPost('/api/radio/unkey', {}, 'Unkey failed')) setPanelMsg('Unkeyed');
+}
+
+async function radioAction(action, value = 0) {
+  const ok = await radioPost('/api/radio/action', {action, value}, 'Not sent');
+  if (ok) setPanelMsg('');
+  return ok;
+}
+
+async function stepFilter(action) {
+  if (await radioAction(action)) refreshPanel();
+}
+
+function onVolumeInput() {
+  const v = Number(document.getElementById('afSlider').value);
+  document.getElementById('afValue').textContent = String(v);
+  sendVolume(v);
+}
+
+// sendVolume sends one position at a time, so they can't arrive out of order,
+// and always finishes with the newest.
+async function sendVolume(v) {
+  afNext = v;
+  if (afSending) return;
+  afSending = true;
+  while (afNext !== null) {
+    const next = afNext;
+    afNext = null;
+    await radioAction('volume', next);
+    await new Promise(r => setTimeout(r, AF_SEND_MS));
+  }
+  afSending = false;
 }
 
 function setStatus(running, msg) {

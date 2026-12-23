@@ -19,6 +19,9 @@ func jsFunc(t *testing.T, name string) string {
 	html := string(b)
 	start := strings.Index(html, "\nfunction "+name+"(")
 	if start < 0 {
+		start = strings.Index(html, "\nasync function "+name+"(")
+	}
+	if start < 0 {
 		t.Fatalf("webui.html has no function %s", name)
 	}
 	start++
